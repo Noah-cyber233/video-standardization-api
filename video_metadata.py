@@ -9,8 +9,10 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
 # ================== 仅修改这里 ==================
-ROOT_DIR = Path(r"D:\监控视频\监控MP4")
-OUTPUT_DIR = Path(r"D:\监控视频\统计结果")
+BASE_DIR = Path(__file__).resolve().parent
+
+ROOT_DIR = BASE_DIR / "data"
+OUTPUT_DIR = BASE_DIR / "output"
 # =================================================
 
 VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mov', '.mkv', '.flv', '.wmv', '.m4v', '.ts'}
