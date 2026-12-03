@@ -14,17 +14,14 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Response
+from fastapi import FastAPI, File, HTTPException, UploadFile, Response
 from fastapi.responses import FileResponse
 
 from video_metadata import HEADERS, VIDEO_EXTENSIONS, parse_filename, parse_folders, write_xlsx
 
-app = FastAPI(title="MP4视频元数据异步标准化接口", version="2.2.0")
+app = FastAPI(title="监控视频元数据异步标准化接口", version="2.3.0")
 WORK_ROOT = Path(os.environ.get("VIDEO_API_WORK_ROOT", str(Path.home() / "video_standardization" / "tasks"))).expanduser().resolve()
-# Only permit server-side directory mode inside this explicitly configured path.
-ALLOWED_INPUT_ROOT = Path(os.environ.get("VIDEO_API_ALLOWED_ROOT", str(Path.home() / "video_standardization" / "data"))).expanduser().resolve()
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 5 * 1024 * 1024 * 1024
@@ -81,6 +78,9 @@ def extract_zip_safely(zip_path: Path, dest: Path, task_id: str) -> None:
             raise ValueError("ZIP 解压后大小超过限制")
         for info in infos:
             check_cancel(task_id)
+            # ZIP 只负责打包，不允许压缩视频文件
+            if not info.is_dir() and info.compress_type != zipfile.ZIP_STORED:
+                raise ValueError("输入 ZIP 必须使用 ZIP_STORED（仅打包、不压缩）")
             raw = info.filename.replace("\\", "/")
             p = PurePosixPath(raw)
             if p.is_absolute() or ".." in p.parts or not raw or ":" in raw.split("/")[0]:
@@ -154,35 +154,37 @@ def process_task(task_id: str) -> None:
             task.update(status="running", updatedAt=utc_now())
             info = dict(task)
         job_root = Path(info["_job_root"])
-        root = Path(info["_root_dir"]) if info["_mode"] == "directory" else job_root / "input"
-        if info["_mode"] == "zip":
-            root.mkdir(exist_ok=True)
-            extract_zip_safely(Path(info["_upload_path"]), root, task_id)
-            children = list(root.iterdir())
-            if len(children) == 1 and children[0].is_dir():
+        root = job_root / "input"
+        root.mkdir(exist_ok=True)
+        extract_zip_safely(Path(info["_upload_path"]), root, task_id)
+        # 仅剥离明显的包装目录，不能误删“二车间”等业务目录
+        children = list(root.iterdir())
+        if len(children) == 1 and children[0].is_dir():
+            import re
+            if not re.search(r"车间|号库|仓库", children[0].name):
                 root = children[0]
         check_cancel(task_id)
         if not root.is_dir():
             raise FileNotFoundError("视频根目录不存在")
         records = build_records_cancellable(root, task_id)
         check_cancel(task_id)
-        if info["_mode"] == "zip":
-            for r in records:
-                r["video_link"] = "未知"
+        # 上传文件保存在服务器任务临时目录；结果表不提供无效的本机绝对链接
+        for r in records:
+            r["video_link"] = "未知"
         counts = Counter(r["source_id"] for r in records if r["source_id"] != "未知")
         summary = {
             "total_videos": len(records),
             "complete_videos": sum(r["status"] == "完整" for r in records),
             "incomplete_videos": sum(r["status"] != "完整" for r in records),
             "duplicate_source_ids": sum(v - 1 for v in counts.values() if v > 1),
-            "input_mode": info["_mode"],
-            "video_links_available": info["_mode"] == "directory",
+            "input_mode": "zip",
+            "video_links_available": False,
         }
         data = {
             "tableHeader": dict(HEADERS),
             "summary": summary,
             "records": [{key: r.get(key, "未知") for key, _ in HEADERS} for r in records],
-            "note": "每条记录对应 ZIP 或目录中的一个视频文件名条目；空占位文件仅用于目录索引联调，不能计为真实视频。ZIP 模式的链接设为未知。",
+            "note": "每条记录对应 ZIP 中的视频文件名条目；空占位文件仅用于目录索引联调，不代表真实视频。链接设为未知。",
         }
         out = job_root / "output"
         out.mkdir(exist_ok=True)
@@ -205,7 +207,7 @@ def process_task(task_id: str) -> None:
             if t["_cancel_event"].is_set():
                 raise TaskCancelled()
             t.update(status="completed", summary=summary, error=None,
-                     downloadUrl=f"/api/v1/video/result/{task_id}", updatedAt=utc_now())
+                     downloadUrl=f"/api/v1/video/task/{task_id}/artifacts/result_zip", updatedAt=utc_now())
     except TaskCancelled:
         mark_cancelled(task_id)
     except Exception as exc:
@@ -220,48 +222,35 @@ def process_task(task_id: str) -> None:
 
 @app.post("/api/v1/video/extract", status_code=202)
 async def submit_task(
-    file: Optional[UploadFile] = File(None, description="输入 ZIP 文件，file 与 rootDir 二选一"),
-    rootDir: Optional[str] = Form(None, description="Ubuntu 服务器目录；须位于 VIDEO_API_ALLOWED_ROOT 内，仅用于联调"),
-    requestIdentifier: Optional[str] = Form(None),
+    file: UploadFile = File(..., description="必须上传无压缩 ZIP（ZIP_STORED），保留内部文件夹层级"),
 ):
-    if bool(file) == bool(rootDir and rootDir.strip()):
-        raise HTTPException(status_code=400, detail="必须且只能提供 file（ZIP）或 rootDir（本地目录）")
-    if file and not (file.filename or "").lower().endswith(".zip"):
+    if not (file.filename or "").lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="仅支持 ZIP 上传")
-    if rootDir:
-        candidate = Path(rootDir).expanduser()
-        if not candidate.is_absolute() or not candidate.is_dir():
-            raise HTTPException(status_code=400, detail="rootDir 必须是 Ubuntu 上存在的绝对目录")
-        if not candidate.resolve().is_relative_to(ALLOWED_INPUT_ROOT):
-            raise HTTPException(status_code=403, detail="rootDir 不在服务器允许访问的数据目录内")
     task_id = uuid.uuid4().hex
     job_root = WORK_ROOT / task_id
     job_root.mkdir(parents=True, exist_ok=False)
-    mode = "zip" if file else "directory"
-    upload_path = None
-    if file:
-        upload_path = job_root / "upload.zip"
-        n = 0
-        try:
-            with upload_path.open("wb") as target:
-                while chunk := await file.read(1024 * 1024):
-                    n += len(chunk)
-                    if n > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="上传 ZIP 超出演示大小限制")
-                    target.write(chunk)
-        except Exception:
-            shutil.rmtree(job_root, ignore_errors=True)
-            raise
-        finally:
-            await file.close()
+    upload_path = job_root / "upload.zip"
+    size = 0
+    try:
+        with upload_path.open("wb") as target:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="上传 ZIP 超出演示大小限制")
+                target.write(chunk)
+    except Exception:
+        shutil.rmtree(job_root, ignore_errors=True)
+        raise
+    finally:
+        await file.close()
+
     event = threading.Event()
     with LOCK:
         TASKS[task_id] = {
-            "taskId": task_id, "requestIdentifier": requestIdentifier or task_id,
+            "taskId": task_id,
             "status": "pending", "createdAt": utc_now(), "updatedAt": utc_now(),
             "summary": None, "error": None, "downloadUrl": None,
-            "_job_root": str(job_root), "_upload_path": str(upload_path) if upload_path else None,
-            "_root_dir": str(Path(rootDir).resolve()) if rootDir else None, "_mode": mode,
+            "_job_root": str(job_root), "_upload_path": str(upload_path),
             "_cancel_event": event, "_future": None,
         }
     future = WORKERS.submit(process_task, task_id)
@@ -303,12 +292,41 @@ def cancel_task(task_id: str, response: Response):
 
 @app.get("/api/v1/video/result/{task_id}")
 def get_result(task_id: str):
+    """返回任务结果信息（JSON），不在这里传输 ZIP 二进制。"""
     t = public_task(task_id)
-    if t["status"] == "cancelled" or t["status"] == "cancelling":
-        raise HTTPException(status_code=409, detail="任务已取消或正在取消，无法下载结果")
+    if t["status"] in ("cancelled", "cancelling"):
+        raise HTTPException(status_code=409, detail="任务已取消或正在取消")
     if t["status"] != "completed":
-        raise HTTPException(status_code=409, detail="结果尚未生成，请先查询任务状态")
+        raise HTTPException(status_code=409, detail="任务尚未完成")
     bundle = WORK_ROOT / task_id / "视频数据标准化结果.zip"
     if not bundle.is_file():
-        raise HTTPException(status_code=404, detail="结果文件不存在")
-    return FileResponse(bundle, media_type="application/zip", filename="视频数据标准化结果.zip")
+        raise HTTPException(status_code=404, detail="结果产物不存在")
+    return {
+        "code": 200,
+        "message": "Task completed",
+        "data": {
+            "taskId": task_id,
+            "status": "completed",
+            "summary": t["summary"],
+            "artifacts": [{
+                "artifactId": "result_zip",
+                "fileName": bundle.name,
+                "contentType": "application/zip",
+                "downloadUrl": f"/api/v1/video/task/{task_id}/artifacts/result_zip",
+            }],
+        },
+    }
+
+
+@app.get("/api/v1/video/task/{task_id}/artifacts/{artifact_id}")
+def download_artifact(task_id: str, artifact_id: str):
+    """独立的结果 ZIP 下载接口。"""
+    if artifact_id != "result_zip":
+        raise HTTPException(status_code=404, detail="产物不存在")
+    t = public_task(task_id)
+    if t["status"] != "completed":
+        raise HTTPException(status_code=409, detail="任务未完成或已取消，无法下载")
+    bundle = WORK_ROOT / task_id / "视频数据标准化结果.zip"
+    if not bundle.is_file():
+        raise HTTPException(status_code=404, detail="结果产物不存在")
+    return FileResponse(bundle, media_type="application/zip", filename=bundle.name)
