@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse
 
 from video_metadata import HEADERS, VIDEO_EXTENSIONS, parse_filename, parse_folders, write_xlsx
 
-app = FastAPI(title="监控视频元数据异步标准化接口", version="2.3.0")
+app = FastAPI(title="MP4视频元数据异步标准化接口", version="2.4.0")
 WORK_ROOT = Path(os.environ.get("VIDEO_API_WORK_ROOT", str(Path.home() / "video_standardization" / "tasks"))).expanduser().resolve()
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
@@ -51,6 +51,23 @@ def public_task(task_id: str) -> dict:
         return task_public(t)
 
 
+def update_progress(task_id: str, *, stage: str | None = None, percent: int | None = None,
+                    processed: int | None = None, total: int | None = None) -> None:
+    """Update the in-memory progress snapshot (best-effort, monotonic percentage)."""
+    with LOCK:
+        t = TASKS[task_id]
+        progress = t["progress"]
+        if stage is not None:
+            progress["stage"] = stage
+        if percent is not None:
+            progress["percent"] = max(progress["percent"], min(100, max(0, int(percent))))
+        if processed is not None:
+            progress["processed"] = processed
+        if total is not None:
+            progress["total"] = total
+        t["updatedAt"] = utc_now()
+
+
 def check_cancel(task_id: str) -> None:
     with LOCK:
         if TASKS[task_id]["_cancel_event"].is_set():
@@ -62,6 +79,7 @@ def mark_cancelled(task_id: str) -> None:
         task = TASKS[task_id]
         task.update(status="cancelled", summary=None, error=None, downloadUrl=None,
                     updatedAt=utc_now())
+        task["progress"]["stage"] = "已取消"
     # The uploaded input is kept for diagnosis; any result is removed.
     job_root = WORK_ROOT / task_id
     (job_root / "视频数据标准化结果.zip").unlink(missing_ok=True)
@@ -90,6 +108,9 @@ def extract_zip_safely(zip_path: Path, dest: Path, task_id: str) -> None:
             target = dest.joinpath(*p.parts).resolve()
             if not target.is_relative_to(dest.resolve()):
                 raise ValueError("ZIP 包含越界路径")
+        total_bytes = sum(i.file_size for i in infos if not i.is_dir())
+        copied_bytes = 0
+        last_percent = -1
         for info in infos:
             check_cancel(task_id)
             p = PurePosixPath(info.filename.replace("\\", "/"))
@@ -105,6 +126,12 @@ def extract_zip_safely(zip_path: Path, dest: Path, task_id: str) -> None:
                     if not chunk:
                         break
                     out.write(chunk)
+                    copied_bytes += len(chunk)
+                    percent = 5 + int(40 * copied_bytes / total_bytes) if total_bytes else 45
+                    if percent != last_percent:
+                        update_progress(task_id, percent=percent)
+                        last_percent = percent
+        update_progress(task_id, percent=45)
 
 
 def build_records_cancellable(root: Path, task_id: str) -> list[dict]:
@@ -116,6 +143,7 @@ def build_records_cancellable(root: Path, task_id: str) -> list[dict]:
             files.append(path)
     check_cancel(task_id)
     files.sort(key=lambda p: str(p.relative_to(root)).casefold())
+    update_progress(task_id, stage="解析视频属性", percent=55, processed=0, total=len(files))
     counts = defaultdict(int)
     records = []
     for file in files:
@@ -142,6 +170,11 @@ def build_records_cancellable(root: Path, task_id: str) -> list[dict]:
             "status": status,
             "video_link": str(file.resolve()),
         })
+        done = len(records)
+        percent = 55 + int(30 * done / len(files)) if files else 85
+        if done == len(files) or done % 50 == 0 or percent > (55 + int(30 * (done - 1) / len(files))):
+            update_progress(task_id, percent=percent, processed=done)
+    update_progress(task_id, percent=85)
     return records
 
 
@@ -152,10 +185,12 @@ def process_task(task_id: str) -> None:
             if task["_cancel_event"].is_set():
                 raise TaskCancelled()
             task.update(status="running", updatedAt=utc_now())
+            task["progress"].update(stage="准备解包", percent=5)
             info = dict(task)
         job_root = Path(info["_job_root"])
         root = job_root / "input"
         root.mkdir(exist_ok=True)
+        update_progress(task_id, stage="解包 ZIP")
         extract_zip_safely(Path(info["_upload_path"]), root, task_id)
         # 仅剥离明显的包装目录，不能误删“二车间”等业务目录
         children = list(root.iterdir())
@@ -166,6 +201,7 @@ def process_task(task_id: str) -> None:
         check_cancel(task_id)
         if not root.is_dir():
             raise FileNotFoundError("视频根目录不存在")
+        update_progress(task_id, stage="扫描视频目录", percent=45)
         records = build_records_cancellable(root, task_id)
         check_cancel(task_id)
         # 上传文件保存在服务器任务临时目录；结果表不提供无效的本机绝对链接
@@ -192,10 +228,13 @@ def process_task(task_id: str) -> None:
         js = out / "视频数据汇总.json"
         # write_xlsx() is not interruptible internally; cancellation is checked immediately after.
         check_cancel(task_id)
+        update_progress(task_id, stage="生成 Excel 与 JSON", percent=85)
         write_xlsx(records, excel)
         check_cancel(task_id)
+        update_progress(task_id, percent=92)
         js.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         check_cancel(task_id)
+        update_progress(task_id, stage="打包输出 ZIP", percent=95)
         bundle = job_root / "视频数据标准化结果.zip"
         with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as z:
             for f in (js, excel):
@@ -208,6 +247,7 @@ def process_task(task_id: str) -> None:
                 raise TaskCancelled()
             t.update(status="completed", summary=summary, error=None,
                      downloadUrl=f"/api/v1/video/task/{task_id}/artifacts/result_zip", updatedAt=utc_now())
+            t["progress"].update(stage="已完成", percent=100)
     except TaskCancelled:
         mark_cancelled(task_id)
     except Exception as exc:
@@ -216,6 +256,7 @@ def process_task(task_id: str) -> None:
             if not cancelled:
                 TASKS[task_id].update(status="failed", error=f"{type(exc).__name__}: {str(exc)[:300]}",
                                       updatedAt=utc_now())
+                TASKS[task_id]["progress"]["stage"] = "处理失败"
         if cancelled:
             mark_cancelled(task_id)
 
@@ -250,6 +291,7 @@ async def submit_task(
             "taskId": task_id,
             "status": "pending", "createdAt": utc_now(), "updatedAt": utc_now(),
             "summary": None, "error": None, "downloadUrl": None,
+            "progress": {"percent": 0, "stage": "排队中", "processed": 0, "total": None},
             "_job_root": str(job_root), "_upload_path": str(upload_path),
             "_cancel_event": event, "_future": None,
         }
@@ -279,6 +321,7 @@ def cancel_task(task_id: str, response: Response):
         future = task.get("_future")
         stopped_before_start = bool(future is not None and future.cancel())
         task["status"] = "cancelled" if stopped_before_start else "cancelling"
+        task["progress"]["stage"] = "已取消" if stopped_before_start else "正在取消"
         task["updatedAt"] = utc_now()
         payload = task_public(task)
     if stopped_before_start:
