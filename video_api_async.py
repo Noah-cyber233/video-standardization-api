@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse
 
 from video_metadata import HEADERS, VIDEO_EXTENSIONS, parse_filename, parse_folders, write_xlsx
 
-app = FastAPI(title="MP4视频元数据异步标准化接口", version="2.4.0")
+app = FastAPI(title="监控视频元数据异步标准化接口", version="2.4.0")
 WORK_ROOT = Path(os.environ.get("VIDEO_API_WORK_ROOT", str(Path.home() / "video_standardization" / "tasks"))).expanduser().resolve()
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
