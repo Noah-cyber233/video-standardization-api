@@ -1,7 +1,6 @@
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
-from zipfile import ZipFile, ZIP_DEFLATED
 from xml.sax.saxutils import escape
 import json
 import re
@@ -166,7 +165,7 @@ def write_xlsx(records, filepath):
 
         if video_path and video_path != "未知":
 
-            # 使用真实的 Windows 本地路径
+            # 使用视频文件路径创建 Excel 原生超链接
             # 创建 Excel 原生超链接
             cell.value = "打开视频"
             cell.hyperlink = video_path
