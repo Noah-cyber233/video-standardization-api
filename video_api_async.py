@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse
 
 from video_metadata import HEADERS, VIDEO_EXTENSIONS, parse_filename, parse_folders, write_xlsx
 
-app = FastAPI(title="监控视频元数据异步标准化接口", version="2.4.0")
+app = FastAPI(title="监控视频元数据异步标准化接口", version="2.5.0")
 WORK_ROOT = Path(os.environ.get("VIDEO_API_WORK_ROOT", str(Path.home() / "video_standardization" / "tasks"))).expanduser().resolve()
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
@@ -97,8 +97,11 @@ def extract_zip_safely(zip_path: Path, dest: Path, task_id: str) -> None:
         for info in infos:
             check_cancel(task_id)
             # ZIP 只负责打包，不允许压缩视频文件
-            if not info.is_dir() and info.compress_type != zipfile.ZIP_STORED:
-                raise ValueError("输入 ZIP 必须使用 ZIP_STORED（仅打包、不压缩）")
+            if info.compress_type not in (
+                zipfile.ZIP_STORED,
+                zipfile.ZIP_DEFLATED
+            ):
+                raise ValueError("不支持的 ZIP 压缩方式")
             raw = info.filename.replace("\\", "/")
             p = PurePosixPath(raw)
             if p.is_absolute() or ".." in p.parts or not raw or ":" in raw.split("/")[0]:
