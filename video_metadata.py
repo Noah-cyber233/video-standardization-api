@@ -29,34 +29,52 @@ HEADERS = [
 
 
 def parse_folders(relative_dirs):
-    """按 车间/方位/楼层/监控点 的顺序识别，允许缺失楼层等字段。"""
-    result = {'workshop': '未知', 'direction': '未知', 'floor': '未知', 'camera': '未知'}
+    """按车间/方位/楼层/点位取值，点位名称可以与方位同名。"""
+    result = dict.fromkeys(('workshop', 'direction', 'floor', 'camera'), '未知')
+    dirs = [name.strip() or '未知' for name in relative_dirs]
     directions = {'东', '西', '南', '北', '东北', '东南', '西北', '西南'}
-    for name in relative_dirs:
-        n = name.strip()
-        if re.search(r'车间|号库|仓库', n) and result['workshop'] == '未知':
-            result['workshop'] = n
-        elif re.fullmatch(r'(?:地下)?(?:\d+|[一二三四五六七八九十]+)楼|B\d+|F\d+|负\d+层|\d+层', n, re.I):
-            result['floor'] = n
-        elif n in directions:
-            result['direction'] = n
-        elif re.search(r'监控点|摄像头|摄像机|机位|点位', n) and result['camera'] == '未知':
-            result['camera'] = n
+    floor_pattern = r'(?:(?:地下|负)?(?:\d+|[一二三四五六七八九十]+)(?:层|楼)|[BF]\d+)'
 
-    # 兼容目录名称未包含关键词、但已经严格按规定四级组织的情况
-    if len(relative_dirs) == 4:
-        keys = ['workshop', 'direction', 'floor', 'camera']
-        for key, name in zip(keys, relative_dirs):
-            if result[key] == '未知':
-                result[key] = name
-    elif len(relative_dirs) == 3:
-        # 如 三车间/东/IP监控点3，楼层缺失
-        if result['workshop'] == '未知':
-            result['workshop'] = relative_dirs[0]
-        if result['camera'] == '未知':
-            result['camera'] = relative_dirs[-1]
+    # 跳过 ZIP 外层目录，例如“监控MP4/三车间/西/一楼/西北”。
+    for depth in (4, 3):
+        if len(dirs) >= depth and re.search(r'车间|号库|仓库', dirs[-depth]):
+            dirs = dirs[-depth:]
+            break
+
+    # 四级目录按位置直接读取，第四级即使叫“西北”也只写入点位。
+    if len(dirs) == 4:
+        result['workshop'], result['direction'], result['floor'], result['camera'] = dirs
+        return result
+
+    if len(dirs) == 3:
+        if dirs[0] in directions and re.fullmatch(floor_pattern, dirs[1], re.I):
+            # 西/一楼/西北，缺车间。
+            result['direction'], result['floor'], result['camera'] = dirs
+            return result
+        result['workshop'], middle, last = dirs
+        if re.fullmatch(floor_pattern, middle, re.I):
+            # 三车间/一楼/西北，缺方位。
+            result['floor'], result['camera'] = middle, last
+        else:
+            if middle in directions:
+                result['direction'] = middle
+            if re.fullmatch(floor_pattern, last, re.I):
+                result['floor'] = last  # 三车间/西/一楼，缺点位。
+            else:
+                result['camera'] = last  # 三车间/西/西北，缺楼层。
+        return result
+
+    # 其余不规则目录根据名称识别，已识别的方位不再被后续目录覆盖。
+    for name in dirs:
+        if re.search(r'车间|号库|仓库', name) and result['workshop'] == '未知':
+            result['workshop'] = name
+        elif re.fullmatch(floor_pattern, name, re.I):
+            result['floor'] = name
+        elif name in directions and result['direction'] == '未知':
+            result['direction'] = name
+        elif re.search(r'监控点|摄像头|摄像机|机位|点位', name) and result['camera'] == '未知':
+            result['camera'] = name
     return result
-
 
 def parse_filename(file_path):
     """文件名格式：14位开始时间_14位结束时间_数字识别码.mp4"""
